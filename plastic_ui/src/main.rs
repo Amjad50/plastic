@@ -1,4 +1,7 @@
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use directories::ProjectDirs;
 use dynwave::AudioPlayer;
@@ -48,10 +51,11 @@ struct App {
     active_gamepad: Option<gilrs::GamepadId>,
     image_texture: egui::TextureHandle,
     paused: bool,
+    error: Option<String>,
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, nes: NES) -> Self {
+    pub fn new(ctx: &egui::Context, nes: NES, error: Option<String>) -> Self {
         Self {
             fps: Fps::new(TARGET_FPS),
             nes,
@@ -59,6 +63,7 @@ impl App {
             gilrs: Gilrs::new().ok(),
             active_gamepad: None,
             paused: false,
+            error,
             image_texture: ctx.load_texture(
                 "nes-image",
                 egui::ColorImage::from_rgb(
@@ -160,10 +165,11 @@ impl App {
                     .find(|f| f.extension().map(|e| e == "nes").unwrap_or(false));
 
                 if let Some(file) = file {
-                    self.nes = NES::new(file).unwrap();
+                    self.load_rom(file);
                 } else {
-                    // convert to error alert
-                    println!("[ERROR] Dropped file is not a NES ROM, must have .nes extension");
+                    self.error = Some(
+                        "Dropped file is not a NES ROM. It must have a .nes extension.".to_owned(),
+                    );
                 }
             }
             if !i.focused {
@@ -224,13 +230,51 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
     }
 
+    fn load_rom(&mut self, path: &Path) {
+        match NES::new(path) {
+            Ok(nes) => {
+                self.nes = nes;
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(format!("Could not open ROM \"{}\": {err}", path.display()));
+            }
+        }
+    }
+
     fn open_file(&mut self) {
         if let Some(file) = rfd::FileDialog::new()
             .set_title("Open NES ROM")
             .add_filter("NES ROM", &["nes"])
             .pick_file()
         {
-            self.nes = NES::new(file).unwrap();
+            self.load_rom(&file);
+        }
+    }
+
+    fn show_error(&mut self, ctx: &egui::Context) {
+        let Some(message) = self.error.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut dismiss = false;
+        egui::Window::new("Could not open ROM")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.colored_label(egui::Color32::from_rgb(220, 60, 60), message);
+                ui.add_space(8.0);
+                if ui.button("OK").clicked() {
+                    dismiss = true;
+                }
+            });
+        if dismiss {
+            open = false;
+        }
+        if !open {
+            self.error = None;
         }
     }
 
@@ -337,6 +381,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.update_title(ctx);
         self.handle_input(ctx);
+        self.show_error(ctx);
 
         if !self.paused && !self.nes.is_empty() {
             if self.fps.start_frame() {
@@ -417,9 +462,15 @@ impl eframe::App for App {
 
 pub fn main() -> Result<(), eframe::Error> {
     let file = std::env::args().nth(1);
-    let nes = match file {
-        Some(file) => NES::new(&file).unwrap(),
-        None => NES::new_without_file(),
+    let (nes, error) = match file {
+        Some(file) => match NES::new(&file) {
+            Ok(nes) => (nes, None),
+            Err(err) => (
+                NES::new_without_file(),
+                Some(format!("Could not open ROM \"{file}\": {err}")),
+            ),
+        },
+        None => (NES::new_without_file(), None),
     };
 
     eframe::run_native(
@@ -434,6 +485,6 @@ pub fn main() -> Result<(), eframe::Error> {
             vsync: false, // unlock FPS
             ..Default::default()
         },
-        Box::new(|c| Ok(Box::new(App::new(&c.egui_ctx, nes)))),
+        Box::new(|c| Ok(Box::new(App::new(&c.egui_ctx, nes, error)))),
     )
 }
